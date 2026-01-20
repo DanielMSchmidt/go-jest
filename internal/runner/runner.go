@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"go-jest/internal/config"
@@ -49,6 +50,14 @@ type ProgressUpdate struct {
 	Failed int
 }
 
+type OutputUpdate struct {
+	Line string
+}
+
+type ObservedUpdate struct {
+	Test string
+}
+
 type testEvent struct {
 	Action  string  `json:"Action"`
 	Package string  `json:"Package"`
@@ -65,8 +74,8 @@ func (r *Runner) RunAll(ctx context.Context) (RunResult, error) {
 	return r.run(ctx, ModeAll, []string{"./..."}, nil)
 }
 
-func (r *Runner) RunAllWithProgress(ctx context.Context, progress func(ProgressUpdate)) (RunResult, error) {
-	return r.runWithProgress(ctx, ModeAll, []string{"./..."}, nil, progress)
+func (r *Runner) RunAllWithProgress(ctx context.Context, progress func(ProgressUpdate), output func(OutputUpdate), observed func(ObservedUpdate)) (RunResult, error) {
+	return r.runWithProgress(ctx, ModeAll, []string{"./..."}, nil, progress, output, observed)
 }
 
 func (r *Runner) RunPackages(ctx context.Context, mode Mode, testsByPackage map[string][]string) (RunResult, error) {
@@ -109,7 +118,7 @@ func (r *Runner) RunPackages(ctx context.Context, mode Mode, testsByPackage map[
 	return results, nil
 }
 
-func (r *Runner) RunPackagesWithProgress(ctx context.Context, mode Mode, testsByPackage map[string][]string, progress func(ProgressUpdate)) (RunResult, error) {
+func (r *Runner) RunPackagesWithProgress(ctx context.Context, mode Mode, testsByPackage map[string][]string, progress func(ProgressUpdate), output func(OutputUpdate), observed func(ObservedUpdate)) (RunResult, error) {
 	var results RunResult
 	results.Mode = mode
 	results.StartedAt = time.Now()
@@ -130,7 +139,7 @@ func (r *Runner) RunPackagesWithProgress(ctx context.Context, mode Mode, testsBy
 			if progress != nil {
 				progress(ProgressUpdate{Passed: passedTotal + update.Passed, Failed: failedTotal + update.Failed})
 			}
-		})
+		}, output, observed)
 		if err != nil {
 			results.Output = append(results.Output, res.Output...)
 			mergeOutputs(results.TestOutputs, res.TestOutputs)
@@ -159,7 +168,7 @@ func (r *Runner) RunPackagesWithProgress(ctx context.Context, mode Mode, testsBy
 }
 
 func (r *Runner) run(ctx context.Context, mode Mode, packages []string, regex *regexp.Regexp) (RunResult, error) {
-	args := append([]string{"test", "-json"}, packages...)
+	args := append([]string{"test", "-json", "-v"}, packages...)
 	if regex != nil {
 		args = append(args, "-run", regex.String())
 	}
@@ -181,6 +190,9 @@ func (r *Runner) run(ctx context.Context, mode Mode, packages []string, regex *r
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return res, err
+		}
+		if res.FailedCount > 0 {
+			return res, nil
 		}
 		return res, fmt.Errorf("go test failed: %w", err)
 	}
@@ -367,7 +379,6 @@ func (p *eventParser) markFailed(pkg string, testName string) {
 	if parent, ok := parentTestName(testName); ok {
 		p.hasSubtests[parent] = struct{}{}
 		parentKey := pkg + "." + parent
-		p.failedTests[parentKey] = struct{}{}
 		delete(p.passedTests, parentKey)
 	}
 }
@@ -380,8 +391,8 @@ func parentTestName(name string) (string, bool) {
 	return name[:idx], true
 }
 
-func (r *Runner) runWithProgress(ctx context.Context, mode Mode, packages []string, regex *regexp.Regexp, progress func(ProgressUpdate)) (RunResult, error) {
-	args := append([]string{"test", "-json"}, packages...)
+func (r *Runner) runWithProgress(ctx context.Context, mode Mode, packages []string, regex *regexp.Regexp, progress func(ProgressUpdate), output func(OutputUpdate), observed func(ObservedUpdate)) (RunResult, error) {
+	args := append([]string{"test", "-json", "-v"}, packages...)
 	if regex != nil {
 		args = append(args, "-run", regex.String())
 	}
@@ -406,23 +417,38 @@ func (r *Runner) runWithProgress(ctx context.Context, mode Mode, packages []stri
 	parser := newEventParser()
 	var lines []string
 
-	go scanPipe(stdout, linesCh)
-	go scanPipe(stderr, linesCh)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go scanPipe(stdout, linesCh, &wg)
+	go scanPipe(stderr, linesCh, &wg)
 
 	waitCh := make(chan error, 1)
 	go func() {
-		waitCh <- cmd.Wait()
+		err := cmd.Wait()
+		wg.Wait()
 		close(linesCh)
+		waitCh <- err
 	}()
 
 	lastPassed := -1
 	lastFailed := -1
+	seenObserved := map[string]struct{}{}
 	for line := range linesCh {
 		if line == "" {
 			continue
 		}
 		lines = append(lines, line)
+		emitted := emitOutputLine(line, output)
 		parser.ProcessLine(line)
+		if event, ok := decodeEvent(line); ok {
+			if !emitted && output != nil {
+				emitOutputFromEvent(event, output)
+			}
+			emitObservedFromEvent(event, observed, seenObserved)
+			if event.Action == "output" {
+				emitObservedFromOutput(event, observed, seenObserved)
+			}
+		}
 		_, _, passedCount, failedCount, _, _ := parser.Results()
 		if progress != nil && (passedCount != lastPassed || failedCount != lastFailed) {
 			progress(ProgressUpdate{Passed: passedCount, Failed: failedCount})
@@ -447,15 +473,85 @@ func (r *Runner) runWithProgress(ctx context.Context, mode Mode, packages []stri
 		if errors.Is(err, context.Canceled) {
 			return res, err
 		}
+		if res.FailedCount > 0 {
+			return res, nil
+		}
 		return res, fmt.Errorf("go test failed: %w", err)
 	}
 
 	return res, nil
 }
 
-func scanPipe(reader io.Reader, linesCh chan<- string) {
+func scanPipe(reader io.Reader, linesCh chan<- string, wg *sync.WaitGroup) {
+	defer wg.Done()
 	scanner := bufio.NewScanner(reader)
 	for scanner.Scan() {
 		linesCh <- scanner.Text()
 	}
+}
+
+func decodeEvent(line string) (testEvent, bool) {
+	var event testEvent
+	if err := json.Unmarshal([]byte(line), &event); err != nil {
+		return testEvent{}, false
+	}
+	return event, true
+}
+
+func emitOutputLine(line string, output func(OutputUpdate)) bool {
+	if output == nil {
+		return false
+	}
+	if _, ok := decodeEvent(line); ok {
+		return false
+	}
+	output(OutputUpdate{Line: line})
+	return true
+}
+
+func emitOutputFromEvent(event testEvent, output func(OutputUpdate)) {
+	if output == nil {
+		return
+	}
+	if event.Output == "" {
+		return
+	}
+	for _, line := range strings.Split(strings.TrimRight(event.Output, "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		output(OutputUpdate{Line: line})
+	}
+}
+
+func emitObservedFromEvent(event testEvent, observed func(ObservedUpdate), seen map[string]struct{}) {
+	if observed == nil || event.Package == "" || event.Test == "" {
+		return
+	}
+	full := event.Package + "." + event.Test
+	if _, ok := seen[full]; ok {
+		return
+	}
+	seen[full] = struct{}{}
+	observed(ObservedUpdate{Test: full})
+}
+
+func emitObservedFromOutput(event testEvent, observed func(ObservedUpdate), seen map[string]struct{}) {
+	if observed == nil || event.Package == "" || event.Output == "" {
+		return
+	}
+	output := strings.TrimSpace(event.Output)
+	if !strings.HasPrefix(output, "=== RUN") {
+		return
+	}
+	parts := strings.Fields(output)
+	if len(parts) < 3 {
+		return
+	}
+	full := event.Package + "." + parts[2]
+	if _, ok := seen[full]; ok {
+		return
+	}
+	seen[full] = struct{}{}
+	observed(ObservedUpdate{Test: full})
 }

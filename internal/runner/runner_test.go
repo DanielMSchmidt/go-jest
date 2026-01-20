@@ -59,8 +59,8 @@ func TestParseTestEventsSubtestParentStatus(t *testing.T) {
 	if failedCount == 0 {
 		t.Fatalf("expected failed count to include subtest")
 	}
-	if !contains(failedTests, "example/pkg.TestParent") {
-		t.Fatalf("expected parent marked failing")
+	if contains(failedTests, "example/pkg.TestParent") {
+		t.Fatalf("did not expect parent marked failing")
 	}
 }
 
