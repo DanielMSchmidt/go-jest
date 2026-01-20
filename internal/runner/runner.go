@@ -30,17 +30,18 @@ type Runner struct {
 }
 
 type RunResult struct {
-	Mode         Mode
-	StartedAt    time.Time
-	FinishedAt   time.Time
-	FailedTests  []string
-	PackageFails []string
-	PassedCount  int
-	FailedCount  int
-	Output       []string
-	TestOutputs  map[string][]string
-	FocusedTests []string
-	OnlyFailing  bool
+	Mode          Mode
+	StartedAt     time.Time
+	FinishedAt    time.Time
+	FailedTests   []string
+	PackageFails  []string
+	PassedCount   int
+	FailedCount   int
+	Output        []string
+	TestOutputs   map[string][]string
+	ObservedTests []string
+	FocusedTests  []string
+	OnlyFailing   bool
 }
 
 type ProgressUpdate struct {
@@ -168,12 +169,13 @@ func (r *Runner) run(ctx context.Context, mode Mode, packages []string, regex *r
 	cmd.Dir = r.Root
 	output, err := cmd.CombinedOutput()
 	res.Output = parseOutput(output)
-	failedTests, pkgFails, passedCount, failedCount, testOutputs := parseTestEvents(res.Output)
+	failedTests, pkgFails, passedCount, failedCount, testOutputs, observedTests := parseTestEvents(res.Output)
 	res.FailedTests = failedTests
 	res.PackageFails = pkgFails
 	res.PassedCount = passedCount
 	res.FailedCount = failedCount
 	res.TestOutputs = testOutputs
+	res.ObservedTests = observedTests
 	res.FinishedAt = time.Now()
 
 	if err != nil {
@@ -195,14 +197,14 @@ func parseOutput(output []byte) []string {
 	return lines
 }
 
-func parseTestEvents(lines []string) ([]string, []string, int, int, map[string][]string) {
+func parseTestEvents(lines []string) ([]string, []string, int, int, map[string][]string, []string) {
 	parser := newEventParser()
 	for _, line := range lines {
 		parser.ProcessLine(line)
 	}
 
-	failedTests, pkgFails, passedCount, failedCount, outputs := parser.Results()
-	return failedTests, pkgFails, passedCount, failedCount, outputs
+	failedTests, pkgFails, passedCount, failedCount, outputs, observedTests := parser.Results()
+	return failedTests, pkgFails, passedCount, failedCount, outputs, observedTests
 }
 
 func buildRegex(tests []string) *regexp.Regexp {
@@ -248,8 +250,8 @@ type eventParser struct {
 	pkgFails    map[string]struct{}
 	lastRunning map[string]string
 	passedTests map[string]struct{}
-	passedCount int
-	failedCount int
+	hasSubtests map[string]struct{}
+	observed    map[string]struct{}
 	outputs     map[string][]string
 }
 
@@ -259,6 +261,8 @@ func newEventParser() *eventParser {
 		pkgFails:    map[string]struct{}{},
 		lastRunning: map[string]string{},
 		passedTests: map[string]struct{}{},
+		hasSubtests: map[string]struct{}{},
+		observed:    map[string]struct{}{},
 		outputs:     map[string][]string{},
 	}
 }
@@ -271,6 +275,12 @@ func (p *eventParser) ProcessLine(line string) {
 
 	if event.Action == "run" && event.Test != "" {
 		p.lastRunning[event.Package] = event.Test
+		if event.Package != "" {
+			p.observed[event.Package+"."+event.Test] = struct{}{}
+			if parent, ok := parentTestName(event.Test); ok {
+				p.hasSubtests[parent] = struct{}{}
+			}
+		}
 	}
 
 	if event.Output != "" {
@@ -279,6 +289,12 @@ func (p *eventParser) ProcessLine(line string) {
 			parts := strings.Fields(output)
 			if len(parts) >= 3 {
 				p.lastRunning[event.Package] = parts[2]
+				if event.Package != "" {
+					p.observed[event.Package+"."+parts[2]] = struct{}{}
+					if parent, ok := parentTestName(parts[2]); ok {
+						p.hasSubtests[parent] = struct{}{}
+					}
+				}
 			}
 		}
 
@@ -293,11 +309,7 @@ func (p *eventParser) ProcessLine(line string) {
 
 		if strings.Contains(output, "panic:") || strings.Contains(output, "fatal error") {
 			if testName != "" {
-				key := event.Package + "." + testName
-				if _, ok := p.failedTests[key]; !ok {
-					p.failedTests[key] = struct{}{}
-					p.failedCount++
-				}
+				p.markFailed(event.Package, testName)
 			} else if event.Package != "" {
 				p.pkgFails[event.Package] = struct{}{}
 			}
@@ -305,28 +317,67 @@ func (p *eventParser) ProcessLine(line string) {
 	}
 
 	if event.Action == "pass" && event.Test != "" {
-		key := event.Package + "." + event.Test
-		if _, ok := p.passedTests[key]; !ok {
-			p.passedTests[key] = struct{}{}
-			p.passedCount++
-		}
+		p.markPassed(event.Package, event.Test)
 	}
 
 	if event.Action == "fail" {
 		if event.Test != "" {
-			key := event.Package + "." + event.Test
-			if _, ok := p.failedTests[key]; !ok {
-				p.failedTests[key] = struct{}{}
-				p.failedCount++
-			}
+			p.markFailed(event.Package, event.Test)
 		} else if event.Package != "" {
 			p.pkgFails[event.Package] = struct{}{}
 		}
 	}
 }
 
-func (p *eventParser) Results() ([]string, []string, int, int, map[string][]string) {
-	return keys(p.failedTests), keys(p.pkgFails), p.passedCount, p.failedCount, p.outputs
+func (p *eventParser) Results() ([]string, []string, int, int, map[string][]string, []string) {
+	return keys(p.failedTests), keys(p.pkgFails), len(p.passedTests), len(p.failedTests), p.outputs, keys(p.observed)
+}
+
+func (p *eventParser) markPassed(pkg string, testName string) {
+	if pkg == "" || testName == "" {
+		return
+	}
+
+	key := pkg + "." + testName
+	if _, ok := p.failedTests[key]; ok {
+		return
+	}
+	if _, ok := p.hasSubtests[testName]; ok {
+		return
+	}
+	p.passedTests[key] = struct{}{}
+
+	if parent, ok := parentTestName(testName); ok {
+		p.hasSubtests[parent] = struct{}{}
+		parentKey := pkg + "." + parent
+		if _, failed := p.failedTests[parentKey]; !failed {
+			p.passedTests[parentKey] = struct{}{}
+		}
+	}
+}
+
+func (p *eventParser) markFailed(pkg string, testName string) {
+	if pkg == "" || testName == "" {
+		return
+	}
+	key := pkg + "." + testName
+	p.failedTests[key] = struct{}{}
+	delete(p.passedTests, key)
+
+	if parent, ok := parentTestName(testName); ok {
+		p.hasSubtests[parent] = struct{}{}
+		parentKey := pkg + "." + parent
+		p.failedTests[parentKey] = struct{}{}
+		delete(p.passedTests, parentKey)
+	}
+}
+
+func parentTestName(name string) (string, bool) {
+	idx := strings.Index(name, "/")
+	if idx <= 0 {
+		return "", false
+	}
+	return name[:idx], true
 }
 
 func (r *Runner) runWithProgress(ctx context.Context, mode Mode, packages []string, regex *regexp.Regexp, progress func(ProgressUpdate)) (RunResult, error) {
@@ -372,8 +423,7 @@ func (r *Runner) runWithProgress(ctx context.Context, mode Mode, packages []stri
 		}
 		lines = append(lines, line)
 		parser.ProcessLine(line)
-		failedTests, _, passedCount, failedCount, _ := parser.Results()
-		_ = failedTests
+		_, _, passedCount, failedCount, _, _ := parser.Results()
 		if progress != nil && (passedCount != lastPassed || failedCount != lastFailed) {
 			progress(ProgressUpdate{Passed: passedCount, Failed: failedCount})
 			lastPassed = passedCount
@@ -383,13 +433,14 @@ func (r *Runner) runWithProgress(ctx context.Context, mode Mode, packages []stri
 
 	err = <-waitCh
 
-	failedTests, pkgFails, passedCount, failedCount, testOutputs := parser.Results()
+	failedTests, pkgFails, passedCount, failedCount, testOutputs, observedTests := parser.Results()
 	res.Output = lines
 	res.FailedTests = failedTests
 	res.PackageFails = pkgFails
 	res.PassedCount = passedCount
 	res.FailedCount = failedCount
 	res.TestOutputs = testOutputs
+	res.ObservedTests = observedTests
 	res.FinishedAt = time.Now()
 
 	if err != nil {

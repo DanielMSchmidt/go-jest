@@ -169,6 +169,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.failing = filterIgnored(typed.result.FailedTests, m.cfg.IgnoreTests)
 			m.passedCount = typed.result.PassedCount
 			m.failedCount = typed.result.FailedCount
+			m.mergeObservedTests(typed.result.ObservedTests)
 			m.updateStatuses()
 		}
 		return m, nil
@@ -417,6 +418,15 @@ func limitLines(lines []string, max int) []string {
 	return lines[:max]
 }
 
+func stringSliceContains(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Model) prepareRun(mode runner.Mode) {
 	m.errorList = append([]string(nil), m.failing...)
 	m.statuses = map[string]status{}
@@ -447,6 +457,56 @@ func (m *Model) updateStatuses() {
 	}
 	m.errorCursor = clamp(m.errorCursor, len(m.errorList))
 	m.pruneExpanded()
+}
+
+func (m *Model) mergeObservedTests(observed []string) {
+	if len(observed) == 0 {
+		return
+	}
+	if m.testsByPkg == nil {
+		m.testsByPkg = map[string][]string{}
+	}
+	if m.cache.Packages == nil {
+		m.cache.Packages = map[string]discovery.CacheEntry{}
+	}
+
+	known := map[string]struct{}{}
+	for _, test := range m.tests {
+		known[test] = struct{}{}
+	}
+
+	updated := false
+	for _, full := range observed {
+		if config.MatchesAny(m.cfg.IgnoreTests, full) {
+			continue
+		}
+		if _, ok := known[full]; ok {
+			continue
+		}
+		known[full] = struct{}{}
+		m.tests = append(m.tests, full)
+
+		idx := strings.LastIndex(full, ".")
+		if idx == -1 {
+			continue
+		}
+		pkg := full[:idx]
+		name := full[idx+1:]
+		m.testsByPkg[pkg] = append(m.testsByPkg[pkg], name)
+		entry := m.cache.Packages[pkg]
+		if !stringSliceContains(entry.Tests, name) {
+			entry.Tests = append(entry.Tests, name)
+			m.cache.Packages[pkg] = entry
+			updated = true
+		}
+	}
+
+	if len(m.tests) > 1 {
+		sort.Strings(m.tests)
+	}
+	if updated {
+		_ = m.discovery.SaveCache(m.cache)
+	}
 }
 
 func (m *Model) moveCursor(delta int) {
