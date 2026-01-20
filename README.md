@@ -14,6 +14,15 @@ Go terminal UI test runner inspired by Jest. It runs `go test` across all packag
 
 - Go 1.21+
 
+## Installation
+
+- GitHub Releases: download the archive for your OS/arch, extract it, and move `go-jest` into your `PATH`.
+- From source (in this repo):
+
+```bash
+go install ./cmd/go-jest
+```
+
 ## Usage
 
 ```bash
