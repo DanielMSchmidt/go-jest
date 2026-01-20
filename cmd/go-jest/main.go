@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -15,9 +16,9 @@ import (
 )
 
 func main() {
-	root, err := os.Getwd()
+	root, err := resolveRoot(os.Args[1:])
 	if err != nil {
-		fmt.Println("failed to get working directory:", err)
+		fmt.Println(err)
 		os.Exit(1)
 	}
 
@@ -28,26 +29,10 @@ func main() {
 	}
 
 	disc := discovery.New(root, cfg)
-	cache, err := disc.LoadCache()
-	if err != nil {
-		fmt.Println("failed to load cache:", err)
-		os.Exit(1)
-	}
-
-	packages, err := disc.ListPackages()
-	if err != nil {
-		fmt.Println("failed to list packages:", err)
-		os.Exit(1)
-	}
-
-	cache, tests, testsByPkg, err := disc.RefreshCache(packages, cache)
-	if err != nil {
-		fmt.Println("failed to discover tests:", err)
-		os.Exit(1)
-	}
-	if err := disc.SaveCache(cache); err != nil {
-		fmt.Println("failed to save cache:", err)
-	}
+	cache := discovery.Cache{Packages: map[string]discovery.CacheEntry{}}
+	var packages []discovery.Package
+	var tests []string
+	testsByPkg := map[string][]string{}
 
 	testRunner := runner.New(root, cfg)
 
@@ -79,4 +64,17 @@ func main() {
 		fmt.Println("program error:", err)
 		os.Exit(1)
 	}
+}
+
+func resolveRoot(args []string) (string, error) {
+	if len(args) > 0 {
+		return filepath.Abs(args[0])
+	}
+
+	root, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("failed to get working directory: %w", err)
+	}
+
+	return root, nil
 }

@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/charmbracelet/bubbles/list"
+	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"go-jest/internal/config"
 	"go-jest/internal/discovery"
@@ -28,7 +30,18 @@ type Model struct {
 	failing     []string
 	selected    map[string]struct{}
 	running     bool
+	listing     bool
 	lastRun     runner.RunResult
+	lastOutputs map[string][]string
+	errorList   []string
+	errorCursor int
+	expanded    map[string]bool
+	statuses    map[string]status
+	spinner     spinner.Model
+	progressCh  <-chan progressMsg
+	runCh       <-chan runMsg
+	passedCount int
+	failedCount int
 	info        string
 	err         error
 	list        list.Model
@@ -36,11 +49,27 @@ type Model struct {
 	runner      *runner.Runner
 	watch       *watch.Watcher
 	watchEvents <-chan watch.Event
+	width       int
+	height      int
 }
+
+type status int
+
+const (
+	statusIdle status = iota
+	statusRunning
+	statusPassing
+	statusFailing
+)
 
 type runMsg struct {
 	result runner.RunResult
 	err    error
+}
+
+type progressMsg struct {
+	passed int
+	failed int
 }
 
 type refreshMsg struct {
@@ -59,6 +88,9 @@ func NewModel(root string, cfg config.Config, disc *discovery.Discovery, cache d
 	listModel.SetFilteringEnabled(true)
 	listModel.SetShowHelp(false)
 
+	spin := spinner.New()
+	spin.Spinner = spinner.Line
+
 	return Model{
 		root:        root,
 		cfg:         cfg,
@@ -73,17 +105,26 @@ func NewModel(root string, cfg config.Config, disc *discovery.Discovery, cache d
 		runner:      testRunner,
 		watch:       watcher,
 		watchEvents: watcher.Events(),
-		running:     true,
+		running:     false,
+		listing:     true,
+		lastOutputs: map[string][]string{},
+		errorList:   []string{},
+		errorCursor: 0,
+		expanded:    map[string]bool{},
+		statuses:    map[string]status{},
+		spinner:     spin,
 	}
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.runCmd(m.mode), m.watchCmd())
+	return tea.Batch(m.refreshCmd(), m.watchCmd(), m.spinner.Tick)
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch typed := msg.(type) {
 	case tea.WindowSizeMsg:
+		m.width = typed.Width
+		m.height = typed.Height
 		m.list.SetSize(typed.Width, typed.Height-8)
 	case tea.KeyMsg:
 		if m.inSelect {
@@ -95,8 +136,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "a":
 			m.mode = runner.ModeAll
 			m.info = "running all tests"
-			m.running = true
-			return m, m.runCmd(m.mode)
+			return m, m.startRun(m.mode)
 		case "o":
 			if len(m.failing) == 0 {
 				m.info = "no failing tests to rerun"
@@ -104,12 +144,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.mode = runner.ModeOnlyFailing
 			m.info = "running failing tests"
-			m.running = true
-			return m, m.runCmd(m.mode)
+			return m, m.startRun(m.mode)
 		case "f":
 			m.inSelect = true
 			m.info = ""
 			m.list.SetItems(toItems(m.tests))
+			return m, nil
+		case "up", "k":
+			m.moveCursor(-1)
+			return m, nil
+		case "down", "j":
+			m.moveCursor(1)
+			return m, nil
+		case "enter":
+			m.toggleExpanded()
 			return m, nil
 		}
 	case runMsg:
@@ -117,14 +165,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.err = typed.err
 		if typed.err == nil {
 			m.lastRun = typed.result
+			m.lastOutputs = typed.result.TestOutputs
 			m.failing = filterIgnored(typed.result.FailedTests, m.cfg.IgnoreTests)
+			m.passedCount = typed.result.PassedCount
+			m.failedCount = typed.result.FailedCount
+			m.updateStatuses()
 		}
 		return m, nil
+	case runStartMsg:
+		m.progressCh = typed.progressCh
+		m.runCh = typed.runCh
+		return m, tea.Batch(m.waitProgressCmd(), m.waitRunCmd())
+	case progressMsg:
+		m.passedCount = typed.passed
+		m.failedCount = typed.failed
+		return m, m.waitProgressCmd()
 	case refreshMsg:
 		if typed.err != nil {
 			m.err = typed.err
 			return m, nil
 		}
+		m.listing = false
 		m.cfg = typed.cfg
 		m.discovery.Config = typed.cfg
 		m.runner.Config = typed.cfg
@@ -132,10 +193,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.testsByPkg = typed.testsByPkg
 		m.cache = typed.cache
 		m.packages = typed.packages
-		m.running = true
-		return m, m.runCmd(m.mode)
+		return m, m.startRun(m.mode)
 	case watch.Event:
+		m.listing = true
 		return m, tea.Batch(m.refreshCmd(), m.watchCmd())
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(typed)
+		if m.running || m.listing {
+			return m, cmd
+		}
+		return m, nil
 	}
 	return m, nil
 }
@@ -145,34 +213,14 @@ func (m Model) View() string {
 		return m.list.View()
 	}
 
-	status := "idle"
-	if m.running {
-		status = "running"
-	}
-	summary := fmt.Sprintf("mode: %s | status: %s | tests: %d | failing: %d", m.mode, status, len(m.tests), len(m.failing))
-	if m.lastRun.FinishedAt.After(m.lastRun.StartedAt) {
-		summary += fmt.Sprintf(" | last run: %s", m.lastRun.FinishedAt.Format(time.Kitchen))
-	}
-
 	var lines []string
-	lines = append(lines, summary)
-	if m.info != "" {
-		lines = append(lines, m.info)
-	}
-	if m.err != nil {
-		lines = append(lines, fmt.Sprintf("error: %v", m.err))
-	}
+	lines = append(lines, m.renderTopBar())
+	lines = append(lines, "")
+	lines = append(lines, "")
+	lines = append(lines, m.renderBody()...)
+	lines = append(lines, "")
+	lines = append(lines, m.renderBottomBar())
 
-	if len(m.failing) > 0 {
-		lines = append(lines, "Failing tests:")
-		lines = append(lines, limitLines(m.failing, 8)...)
-	}
-	if len(m.lastRun.Output) > 0 {
-		lines = append(lines, "Output:")
-		lines = append(lines, limitLines(m.lastRun.Output, 8)...)
-	}
-
-	lines = append(lines, "Keys: a=all, o=only failing, f=filter, q=quit")
 	return strings.Join(lines, "\n")
 }
 
@@ -198,8 +246,7 @@ func (m Model) handleSelectKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.mode = runner.ModeFocused
 		m.info = fmt.Sprintf("running %d selected tests", len(m.selected))
-		m.running = true
-		return m, m.runCmd(m.mode)
+		return m, m.startRun(m.mode)
 	}
 
 	var cmd tea.Cmd
@@ -210,25 +257,79 @@ func (m Model) handleSelectKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) runCmd(mode runner.Mode) tea.Cmd {
 	return func() tea.Msg {
 		ctx := context.Background()
-		switch mode {
-		case runner.ModeAll:
-			result, err := m.runner.RunAll(ctx)
-			return runMsg{result: result, err: err}
-		case runner.ModeOnlyFailing:
-			if len(m.failing) == 0 {
-				return runMsg{err: fmt.Errorf("no failing tests")}
+		progressCh := make(chan progressMsg, 16)
+		resultCh := make(chan runMsg, 1)
+
+		go func() {
+			var result runner.RunResult
+			var err error
+			switch mode {
+			case runner.ModeAll:
+				result, err = m.runner.RunAllWithProgress(ctx, func(update runner.ProgressUpdate) {
+					progressCh <- progressMsg{passed: update.Passed, failed: update.Failed}
+				})
+			case runner.ModeOnlyFailing:
+				if len(m.failing) == 0 {
+					err = fmt.Errorf("no failing tests")
+					break
+				}
+				testsByPkg := groupByPackage(m.failing)
+				result, err = m.runner.RunPackagesWithProgress(ctx, mode, testsByPkg, func(update runner.ProgressUpdate) {
+					progressCh <- progressMsg{passed: update.Passed, failed: update.Failed}
+				})
+			case runner.ModeFocused:
+				testsByPkg := groupByPackage(keys(m.selected))
+				result, err = m.runner.RunPackagesWithProgress(ctx, mode, testsByPkg, func(update runner.ProgressUpdate) {
+					progressCh <- progressMsg{passed: update.Passed, failed: update.Failed}
+				})
+			default:
+				err = fmt.Errorf("unknown mode")
 			}
-			testsByPkg := groupByPackage(m.failing)
-			result, err := m.runner.RunPackages(ctx, mode, testsByPkg)
-			return runMsg{result: result, err: err}
-		case runner.ModeFocused:
-			testsByPkg := groupByPackage(keys(m.selected))
-			result, err := m.runner.RunPackages(ctx, mode, testsByPkg)
-			return runMsg{result: result, err: err}
-		default:
-			return runMsg{err: fmt.Errorf("unknown mode")}
-		}
+			resultCh <- runMsg{result: result, err: err}
+			close(progressCh)
+		}()
+
+		return runStartMsg{progressCh: progressCh, runCh: resultCh}
 	}
+}
+
+func (m *Model) startRun(mode runner.Mode) tea.Cmd {
+	m.running = true
+	m.passedCount = 0
+	m.failedCount = 0
+	m.prepareRun(mode)
+	return m.runCmd(mode)
+}
+
+func (m Model) waitProgressCmd() tea.Cmd {
+	return func() tea.Msg {
+		if m.progressCh == nil {
+			return nil
+		}
+		msg, ok := <-m.progressCh
+		if !ok {
+			return nil
+		}
+		return msg
+	}
+}
+
+func (m Model) waitRunCmd() tea.Cmd {
+	return func() tea.Msg {
+		if m.runCh == nil {
+			return nil
+		}
+		msg, ok := <-m.runCh
+		if !ok {
+			return nil
+		}
+		return msg
+	}
+}
+
+type runStartMsg struct {
+	progressCh <-chan progressMsg
+	runCh      <-chan runMsg
 }
 
 func (m Model) refreshCmd() tea.Cmd {
@@ -237,11 +338,15 @@ func (m Model) refreshCmd() tea.Cmd {
 		if err != nil {
 			return refreshMsg{err: err}
 		}
+		cache, err := m.discovery.LoadCache()
+		if err != nil {
+			return refreshMsg{err: err}
+		}
 		packages, err := m.discovery.ListPackages()
 		if err != nil {
 			return refreshMsg{err: err}
 		}
-		cache, tests, testsByPkg, err := m.discovery.RefreshCache(packages, m.cache)
+		cache, tests, testsByPkg, err := m.discovery.RefreshCache(packages, cache)
 		if err != nil {
 			return refreshMsg{err: err}
 		}
@@ -310,4 +415,268 @@ func limitLines(lines []string, max int) []string {
 		return lines
 	}
 	return lines[:max]
+}
+
+func (m *Model) prepareRun(mode runner.Mode) {
+	m.errorList = append([]string(nil), m.failing...)
+	m.statuses = map[string]status{}
+	for _, name := range m.errorList {
+		m.statuses[name] = statusRunning
+	}
+	m.errorCursor = clamp(m.errorCursor, len(m.errorList))
+	m.pruneExpanded()
+}
+
+func (m *Model) updateStatuses() {
+	failingSet := map[string]struct{}{}
+	for _, name := range m.failing {
+		failingSet[name] = struct{}{}
+	}
+
+	if m.mode != runner.ModeOnlyFailing {
+		m.errorList = append([]string(nil), m.failing...)
+	}
+
+	m.statuses = map[string]status{}
+	for _, name := range m.errorList {
+		if _, ok := failingSet[name]; ok {
+			m.statuses[name] = statusFailing
+		} else {
+			m.statuses[name] = statusPassing
+		}
+	}
+	m.errorCursor = clamp(m.errorCursor, len(m.errorList))
+	m.pruneExpanded()
+}
+
+func (m *Model) moveCursor(delta int) {
+	if len(m.errorList) == 0 {
+		return
+	}
+	m.errorCursor = clamp(m.errorCursor+delta, len(m.errorList))
+}
+
+func (m *Model) toggleExpanded() {
+	if len(m.errorList) == 0 {
+		return
+	}
+	name := m.errorList[m.errorCursor]
+	m.expanded[name] = !m.expanded[name]
+}
+
+func (m *Model) pruneExpanded() {
+	allowed := map[string]struct{}{}
+	for _, name := range m.errorList {
+		allowed[name] = struct{}{}
+	}
+	for name := range m.expanded {
+		if _, ok := allowed[name]; !ok {
+			delete(m.expanded, name)
+		}
+	}
+}
+
+func (m Model) renderTopBar() string {
+	status := "idle"
+	if m.running {
+		status = "running"
+	}
+	if m.listing {
+		status = "listing"
+	}
+
+	barText := m.renderTopRow(status)
+	if m.lastRun.FinishedAt.After(m.lastRun.StartedAt) {
+		barText += fmt.Sprintf("  last:%s", m.lastRun.FinishedAt.Format(time.Kitchen))
+	}
+
+	style := lipgloss.NewStyle().Foreground(lipgloss.Color("230")).Background(lipgloss.Color("236")).Padding(0, 1)
+	bar := style.Width(maxWidth(m.width)).Render(barText)
+	progress := m.renderProgressBar(maxWidth(m.width))
+	return bar + "\n" + progress
+}
+
+func (m Model) renderTopRow(status string) string {
+	items := []string{
+		"go-jest",
+		fmt.Sprintf("mode:%s", m.mode),
+		fmt.Sprintf("status:%s", status),
+	}
+	if m.lastRun.FinishedAt.After(m.lastRun.StartedAt) {
+		items = append(items, fmt.Sprintf("last:%s", m.lastRun.FinishedAt.Format(time.Kitchen)))
+	}
+
+	width := maxWidth(m.width) - 2
+	if width < 20 || len(items) == 1 {
+		return strings.Join(items, "  ")
+	}
+
+	used := 0
+	for _, item := range items {
+		used += len(item)
+	}
+	spaces := width - used
+	if spaces < len(items)-1 {
+		return strings.Join(items, "  ")
+	}
+
+	gaps := len(items) - 1
+	base := spaces / gaps
+	extra := spaces % gaps
+
+	var builder strings.Builder
+	for i, item := range items {
+		builder.WriteString(item)
+		if i == gaps {
+			break
+		}
+		pad := base
+		if i < extra {
+			pad++
+		}
+		builder.WriteString(strings.Repeat(" ", pad))
+	}
+
+	return builder.String()
+}
+
+func (m Model) renderBottomBar() string {
+	help := "a all  o only-failing  f filter  enter expand  q quit"
+	if m.info != "" {
+		help = fmt.Sprintf("%s  |  %s", help, m.info)
+	}
+	style := lipgloss.NewStyle().Foreground(lipgloss.Color("250")).Background(lipgloss.Color("238")).Padding(0, 1)
+	return style.Width(maxWidth(m.width)).Render(help)
+}
+
+func (m Model) renderBody() []string {
+	var lines []string
+
+	if m.running {
+		lines = append(lines, fmt.Sprintf("%s Running tests...", m.spinner.View()))
+		lines = append(lines, "")
+	}
+
+	if m.listing {
+		lines = append(lines, fmt.Sprintf("%s Listing packages and tests...", m.spinner.View()))
+		lines = append(lines, "")
+	}
+
+	if m.err != nil {
+		lines = append(lines, fmt.Sprintf("error: %v", m.err))
+		lines = append(lines, "")
+	}
+
+	if len(m.errorList) == 0 {
+		if !m.running && !m.listing {
+			lines = append(lines, "No failing tests.")
+		}
+		return lines
+	}
+
+	lines = append(lines, "Failing tests:")
+	for idx, name := range m.errorList {
+		cursor := " "
+		if idx == m.errorCursor {
+			cursor = ">"
+		}
+		lines = append(lines, fmt.Sprintf("%s %s %s", cursor, m.statusIndicator(name), name))
+		if m.expanded[name] {
+			output := m.lastOutputs[name]
+			if len(output) == 0 {
+				output = []string{"no failing output captured"}
+			}
+			for _, line := range limitLines(output, 12) {
+				lines = append(lines, "    "+line)
+			}
+			lines = append(lines, "")
+		}
+	}
+	return lines
+}
+
+func (m Model) statusIndicator(name string) string {
+	indicatorStyle := lipgloss.NewStyle().Bold(true)
+	statusValue, ok := m.statuses[name]
+	if !ok {
+		statusValue = statusIdle
+	}
+
+	switch statusValue {
+	case statusFailing:
+		return indicatorStyle.Foreground(lipgloss.Color("196")).Render("x")
+	case statusPassing:
+		return indicatorStyle.Foreground(lipgloss.Color("34")).Render("v")
+	case statusRunning:
+		return indicatorStyle.Foreground(lipgloss.Color("214")).Render(m.spinner.View())
+	default:
+		return indicatorStyle.Foreground(lipgloss.Color("244")).Render("-")
+	}
+}
+
+func (m Model) renderProgressBar(width int) string {
+	barWidth := width - 2
+	if barWidth < 10 {
+		barWidth = 10
+	}
+
+	total := len(m.tests)
+	if total == 0 {
+		style := lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Background(lipgloss.Color("236")).Padding(0, 1)
+		return style.Width(width).Render("no tests discovered")
+	}
+
+	passed := m.passedCount
+	failed := m.failedCount
+	if passed > total {
+		passed = total
+	}
+	if passed+failed > total {
+		failed = total - passed
+		if failed < 0 {
+			failed = 0
+		}
+	}
+
+	passedWidth := int(float64(barWidth) * float64(passed) / float64(total))
+	failedWidth := int(float64(barWidth) * float64(failed) / float64(total))
+	if passedWidth+failedWidth > barWidth {
+		failedWidth = barWidth - passedWidth
+		if failedWidth < 0 {
+			failedWidth = 0
+		}
+	}
+	remainingWidth := barWidth - passedWidth - failedWidth
+	if remainingWidth < 0 {
+		remainingWidth = 0
+	}
+
+	passedSeg := lipgloss.NewStyle().Background(lipgloss.Color("34")).Render(strings.Repeat(" ", passedWidth))
+	failedSeg := lipgloss.NewStyle().Background(lipgloss.Color("196")).Render(strings.Repeat(" ", failedWidth))
+	remainSeg := lipgloss.NewStyle().Background(lipgloss.Color("239")).Render(strings.Repeat(" ", remainingWidth))
+
+	bar := passedSeg + failedSeg + remainSeg
+	label := fmt.Sprintf(" %d/%d passed, %d failed", passed, total, failed)
+	style := lipgloss.NewStyle().Background(lipgloss.Color("236")).Foreground(lipgloss.Color("230")).Padding(0, 1)
+	return style.Width(width).Render(bar + label)
+}
+
+func clamp(value int, length int) int {
+	if length == 0 {
+		return 0
+	}
+	if value < 0 {
+		return 0
+	}
+	if value >= length {
+		return length - 1
+	}
+	return value
+}
+
+func maxWidth(width int) int {
+	if width <= 0 {
+		return 80
+	}
+	return width
 }

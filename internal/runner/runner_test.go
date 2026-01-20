@@ -8,7 +8,7 @@ func TestParseTestEventsDetectsPanic(t *testing.T) {
 		`{"Action":"output","Package":"example/pkg","Test":"TestFoo","Output":"panic: boom\n"}`,
 	}
 
-	failedTests, pkgFails, _, _ := parseTestEvents(lines)
+	failedTests, pkgFails, _, _, _ := parseTestEvents(lines)
 	if len(pkgFails) != 0 {
 		t.Fatalf("expected no package failures")
 	}
@@ -22,7 +22,7 @@ func TestParseTestEventsDetectsFailAction(t *testing.T) {
 		`{"Action":"fail","Package":"example/pkg","Test":"TestBar"}`,
 	}
 
-	failedTests, pkgFails, _, failedCount := parseTestEvents(lines)
+	failedTests, pkgFails, _, failedCount, _ := parseTestEvents(lines)
 	if len(pkgFails) != 0 {
 		t.Fatalf("expected no package failures")
 	}
