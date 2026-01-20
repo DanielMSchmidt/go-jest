@@ -49,3 +49,27 @@ func TestRenderProgressBarSmallWidth(t *testing.T) {
 		t.Fatalf("expected output for small width")
 	}
 }
+
+func TestSubstringFilter(t *testing.T) {
+	term := "add"
+	targets := []string{"testAddWithSimpleNumbers", "TestSubtract"}
+	ranks := substringFilter(term, targets)
+	if len(ranks) != 1 {
+		t.Fatalf("expected 1 match, got %d", len(ranks))
+	}
+	if ranks[0].Index != 0 {
+		t.Fatalf("expected first target to match")
+	}
+}
+
+func TestSubstringFilterCaseInsensitive(t *testing.T) {
+	term := "ADD"
+	targets := []string{"testaddwithsimpleNumbers", "other"}
+	ranks := substringFilter(term, targets)
+	if len(ranks) != 1 {
+		t.Fatalf("expected 1 match, got %d", len(ranks))
+	}
+	if ranks[0].Index != 0 {
+		t.Fatalf("expected first target to match")
+	}
+}
