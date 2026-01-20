@@ -43,6 +43,7 @@ type Model struct {
 	statusHistory    map[string]status
 	baseFailures     []string
 	preserveFailures bool
+	focusTests       []string
 	runningSingle    bool
 	runningTarget    string
 	runningOutputs   map[string][]string
@@ -107,7 +108,11 @@ func NewModel(root string, cfg config.Config, disc *discovery.Discovery, cache d
 	listModel := list.New([]list.Item{}, testItemDelegate{selected: selected}, 0, 0)
 	listModel.Title = "Select Tests"
 	listModel.SetFilteringEnabled(true)
+	listModel.SetShowFilter(true)
+	listModel.Filter = substringFilter
 	listModel.SetShowHelp(false)
+	listModel.SetShowStatusBar(true)
+	listModel.FilterInput.Prompt = "Search> "
 
 	spin := spinner.New()
 	spin.Spinner = spinner.Line
@@ -171,8 +176,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "f":
 			m.inSelect = true
 			m.info = ""
+			m.clearSelected()
 			m.list.SetItems(toItems(m.tests))
-			return m, nil
+			m.list.ResetFilter()
+			var cmd tea.Cmd
+			m.list, cmd = m.list.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+			return m, cmd
 		case "up", "k":
 			m.moveCursor(-1)
 			return m, nil
@@ -263,6 +272,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.listing = true
 		return m, tea.Batch(m.refreshCmd(), m.watchCmd())
+	case list.FilterMatchesMsg:
+		if m.inSelect {
+			var cmd tea.Cmd
+			m.list, cmd = m.list.Update(typed)
+			return m, cmd
+		}
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(typed)
@@ -276,7 +291,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) View() string {
 	if m.inSelect {
-		return m.list.View()
+		return m.list.View() + "\n" + "Type to filter, enter to apply filter/run, space to toggle, X remove, esc to close"
 	}
 
 	var lines []string
@@ -291,6 +306,15 @@ func (m Model) View() string {
 }
 
 func (m Model) handleSelectKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.list.SettingFilter() {
+		var cmd tea.Cmd
+		m.list, cmd = m.list.Update(msg)
+		if msg.String() == "esc" && m.list.FilterValue() == "" && !m.list.SettingFilter() {
+			m.inSelect = false
+		}
+		return m, cmd
+	}
+
 	switch msg.String() {
 	case "esc":
 		m.inSelect = false
@@ -304,6 +328,9 @@ func (m Model) handleSelectKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+	case "ctrl+c", "q":
+		m.inSelect = false
+		return m, tea.Quit
 	case "enter":
 		m.inSelect = false
 		if len(m.selected) == 0 {
@@ -311,9 +338,11 @@ func (m Model) handleSelectKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.mode = runner.ModeFocused
+		m.preserveFailures = false
+		m.focusTests = keys(m.selected)
 		m.info = fmt.Sprintf("running %d selected tests", len(m.selected))
 		return m, m.startRun(m.mode)
-	case "r", "R":
+	case "R":
 		item, ok := m.list.SelectedItem().(testItem)
 		if !ok {
 			return m, nil
@@ -321,7 +350,7 @@ func (m Model) handleSelectKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.inSelect = false
 		m.info = "rerunning selected test"
 		return m, m.startSingleRun(item.title)
-	case "x", "X":
+	case "X":
 		item, ok := m.list.SelectedItem().(testItem)
 		if !ok {
 			return m, nil
@@ -428,6 +457,9 @@ func (m *Model) startRun(mode runner.Mode) tea.Cmd {
 	m.failedCount = 0
 	m.outputLines = nil
 	m.lastCommand = m.buildCommandForMode(mode)
+	if mode != runner.ModeFocused {
+		m.focusTests = nil
+	}
 	m.prepareRun(mode)
 	return m.runCmd(mode)
 }
@@ -657,6 +689,20 @@ func removeListItem(items []list.Item, title string) []list.Item {
 	return result
 }
 
+func substringFilter(term string, targets []string) []list.Rank {
+	term = strings.ToLower(term)
+	if term == "" {
+		return nil
+	}
+	ranks := make([]list.Rank, 0, len(targets))
+	for idx, target := range targets {
+		if strings.Contains(strings.ToLower(target), term) {
+			ranks = append(ranks, list.Rank{Index: idx})
+		}
+	}
+	return ranks
+}
+
 func commonSlashPrefix(values []string) string {
 	if len(values) < 2 {
 		return ""
@@ -711,7 +757,11 @@ func (m Model) modeLabel() string {
 }
 
 func (m *Model) prepareRun(mode runner.Mode) {
-	m.errorList = append([]string(nil), m.failing...)
+	if mode == runner.ModeFocused && len(m.focusTests) > 0 {
+		m.errorList = append([]string(nil), m.focusTests...)
+	} else {
+		m.errorList = append([]string(nil), m.failing...)
+	}
 	m.statuses = map[string]status{}
 	for _, name := range m.errorList {
 		m.statuses[name] = statusRunning
@@ -740,7 +790,9 @@ func (m *Model) prepareRunForTests(tests []string) {
 }
 
 func (m *Model) updateStatuses() {
-	if m.preserveFailures && len(m.baseFailures) > 0 {
+	if m.mode == runner.ModeFocused && len(m.focusTests) > 0 {
+		m.errorList = append([]string(nil), m.focusTests...)
+	} else if m.preserveFailures && len(m.baseFailures) > 0 {
 		m.errorList = append([]string(nil), m.baseFailures...)
 	} else if len(m.baseFailures) > 0 && m.mode != runner.ModeAll {
 		m.errorList = append([]string(nil), m.baseFailures...)
@@ -750,9 +802,7 @@ func (m *Model) updateStatuses() {
 		m.errorList = append([]string(nil), m.failing...)
 	}
 
-	if m.displayPrefix == "" {
-		m.displayPrefix = commonSlashPrefix(m.errorList)
-	}
+	m.displayPrefix = commonSlashPrefix(m.errorList)
 
 	m.statuses = map[string]status{}
 	for _, name := range m.errorList {
@@ -801,6 +851,12 @@ func (m *Model) removeFailure(name string) {
 	}
 	if m.errorCursor >= len(m.errorList) {
 		m.errorCursor = clamp(len(m.errorList)-1, len(m.errorList))
+	}
+}
+
+func (m *Model) clearSelected() {
+	for key := range m.selected {
+		delete(m.selected, key)
 	}
 }
 
@@ -1172,6 +1228,10 @@ func (m Model) renderProgressBar(width int) string {
 }
 
 func (m Model) progressCounts() (int, int, int) {
+	if m.mode == runner.ModeFocused && len(m.focusTests) > 0 {
+		passed, failed := m.statusHistoryCounts(m.focusTests)
+		return passed, failed, len(m.focusTests)
+	}
 	if m.preserveFailures && len(m.baseFailures) > 0 {
 		passed, failed := m.statusHistoryCounts(m.baseFailures)
 		return passed, failed, len(m.baseFailures)
