@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"go-jest/internal/config"
-	"go-jest/internal/runner"
+	"github.com/danielmschmidt/go-jest/internal/config"
+	"github.com/danielmschmidt/go-jest/internal/runner"
 )
 
 func TestRunAllCapturesSubtests(t *testing.T) {

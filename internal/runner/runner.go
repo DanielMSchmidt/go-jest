@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"go-jest/internal/config"
+	"github.com/danielmschmidt/go-jest/internal/config"
 )
 
 type Mode string

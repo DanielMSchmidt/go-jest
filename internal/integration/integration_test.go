@@ -8,14 +8,14 @@ import (
 	"testing"
 	"time"
 
-	"go-jest/internal/config"
-	"go-jest/internal/discovery"
-	"go-jest/internal/runner"
+	"github.com/danielmschmidt/go-jest/internal/config"
+	"github.com/danielmschmidt/go-jest/internal/discovery"
+	"github.com/danielmschmidt/go-jest/internal/runner"
 )
 
 func TestDiscoveryAgainstRepo(t *testing.T) {
 	root := findRepoRoot(t)
-	if !hasModuleName(t, root, "go-jest") {
+	if !hasModuleName(t, root, "github.com/danielmschmidt/go-jest") {
 		t.Skip("unexpected module name")
 	}
 
@@ -46,14 +46,14 @@ func TestDiscoveryAgainstRepo(t *testing.T) {
 		t.Fatalf("expected tests")
 	}
 
-	if !contains(tests, "go-jest/internal/config.TestMatchesAny") {
+	if !contains(tests, "github.com/danielmschmidt/go-jest/internal/config.TestMatchesAny") {
 		t.Fatalf("expected config test in discovery")
 	}
 }
 
 func TestRunnerFocusedAgainstRepo(t *testing.T) {
 	root := findRepoRoot(t)
-	if !hasModuleName(t, root, "go-jest") {
+	if !hasModuleName(t, root, "github.com/danielmschmidt/go-jest") {
 		t.Skip("unexpected module name")
 	}
 
@@ -62,7 +62,7 @@ func TestRunnerFocusedAgainstRepo(t *testing.T) {
 
 	testRunner := runner.New(root, config.Config{})
 	testsByPkg := map[string][]string{
-		"go-jest/internal/config": {"TestMatchesAny"},
+		"github.com/danielmschmidt/go-jest/internal/config": {"TestMatchesAny"},
 	}
 
 	result, err := testRunner.RunPackages(ctx, runner.ModeFocused, testsByPkg)

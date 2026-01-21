@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"go-jest/internal/config"
+	"github.com/danielmschmidt/go-jest/internal/config"
 )
 
 func TestHashPackageChangesOnFileUpdate(t *testing.T) {

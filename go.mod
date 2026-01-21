@@ -1,4 +1,4 @@
-module go-jest
+module github.com/danielmschmidt/go-jest
 
 go 1.21
 

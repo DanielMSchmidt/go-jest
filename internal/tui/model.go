@@ -13,10 +13,10 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"go-jest/internal/config"
-	"go-jest/internal/discovery"
-	"go-jest/internal/runner"
-	"go-jest/internal/watch"
+	"github.com/danielmschmidt/go-jest/internal/config"
+	"github.com/danielmschmidt/go-jest/internal/discovery"
+	"github.com/danielmschmidt/go-jest/internal/runner"
+	"github.com/danielmschmidt/go-jest/internal/watch"
 )
 
 type Model struct {

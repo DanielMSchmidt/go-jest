@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"go-jest/internal/config"
+	"github.com/danielmschmidt/go-jest/internal/config"
 )
 
 const CacheFileName = ".go-jest-cache.json"

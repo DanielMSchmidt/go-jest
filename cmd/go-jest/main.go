@@ -8,11 +8,11 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"go-jest/internal/config"
-	"go-jest/internal/discovery"
-	"go-jest/internal/runner"
-	"go-jest/internal/tui"
-	"go-jest/internal/watch"
+	"github.com/danielmschmidt/go-jest/internal/config"
+	"github.com/danielmschmidt/go-jest/internal/discovery"
+	"github.com/danielmschmidt/go-jest/internal/runner"
+	"github.com/danielmschmidt/go-jest/internal/tui"
+	"github.com/danielmschmidt/go-jest/internal/watch"
 )
 
 func main() {

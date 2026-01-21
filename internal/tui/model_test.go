@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"go-jest/internal/runner"
+	"github.com/danielmschmidt/go-jest/internal/runner"
 )
 
 func TestRenderProgressBarClampsCounts(t *testing.T) {
