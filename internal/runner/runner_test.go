@@ -64,6 +64,50 @@ func TestParseTestEventsSubtestParentStatus(t *testing.T) {
 	}
 }
 
+func TestEmitObservedFromOutput(t *testing.T) {
+	var observed []string
+	seen := map[string]struct{}{}
+	event := testEvent{Package: "example/pkg", Output: "=== RUN TestFoo/Sub\n"}
+	emitObservedFromOutput(event, func(update ObservedUpdate) {
+		observed = append(observed, update.Test)
+	}, seen)
+	if len(observed) != 1 || observed[0] != "example/pkg.TestFoo/Sub" {
+		t.Fatalf("unexpected observed tests: %v", observed)
+	}
+}
+
+func TestEmitOutputFromEventSplitsLines(t *testing.T) {
+	var lines []string
+	event := testEvent{Output: "line1\nline2\n"}
+	emitOutputFromEvent(event, func(update OutputUpdate) {
+		lines = append(lines, update.Line)
+	})
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 lines, got %v", lines)
+	}
+}
+
+func TestEmitOutputLineSkipsJSON(t *testing.T) {
+	var lines []string
+	line := `{"Action":"run","Package":"example/pkg","Test":"TestFoo"}`
+	emitted := emitOutputLine(line, func(update OutputUpdate) {
+		lines = append(lines, update.Line)
+	})
+	if emitted {
+		t.Fatalf("did not expect JSON line to emit")
+	}
+	if len(lines) != 0 {
+		t.Fatalf("did not expect output lines")
+	}
+}
+
+func TestParentTestName(t *testing.T) {
+	parent, ok := parentTestName("TestFoo/Sub")
+	if !ok || parent != "TestFoo" {
+		t.Fatalf("unexpected parent: %v", parent)
+	}
+}
+
 func contains(values []string, target string) bool {
 	for _, value := range values {
 		if value == target {

@@ -47,6 +47,42 @@ func TestFocusedRunOnlyRunsSelectedTests(t *testing.T) {
 	}
 }
 
+func TestRunWithProgressCallbacks(t *testing.T) {
+	root, pkg := writeTestModule(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	progressCalls := 0
+	outputLines := 0
+	observed := 0
+
+	_, err := runner.New(root, config.Config{}).RunPackagesWithProgress(ctx, runner.ModeFocused, map[string][]string{
+		pkg: {"TestAdd"},
+	}, func(update runner.ProgressUpdate) {
+		progressCalls++
+	}, func(update runner.OutputUpdate) {
+		if update.Line != "" {
+			outputLines++
+		}
+	}, func(update runner.ObservedUpdate) {
+		if update.Test != "" {
+			observed++
+		}
+	})
+	if err != nil {
+		t.Fatalf("run with progress: %v", err)
+	}
+	if progressCalls == 0 {
+		t.Fatalf("expected progress callbacks")
+	}
+	if outputLines == 0 {
+		t.Fatalf("expected output callbacks")
+	}
+	if observed == 0 {
+		t.Fatalf("expected observed callbacks")
+	}
+}
+
 func writeTestModule(t *testing.T) (string, string) {
 	t.Helper()
 

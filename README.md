@@ -23,6 +23,12 @@ Go terminal UI test runner inspired by Jest. It runs `go test` across all packag
 go install ./cmd/go-jest
 ```
 
+- From a module path (replace with your fork/module):
+
+```bash
+go install github.com/danielmschmidt/go-jest/cmd/go-jest@latest
+```
+
 ## Usage
 
 ```bash

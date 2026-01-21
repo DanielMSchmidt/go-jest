@@ -38,10 +38,13 @@ type Cache struct {
 type Discovery struct {
 	Root   string
 	Config config.Config
+	runCmd CommandRunner
 }
 
+type CommandRunner func(dir string, name string, args ...string) ([]byte, error)
+
 func New(root string, cfg config.Config) *Discovery {
-	return &Discovery{Root: root, Config: cfg}
+	return &Discovery{Root: root, Config: cfg, runCmd: defaultRunCmd}
 }
 
 func (d *Discovery) LoadCache() (Cache, error) {
@@ -75,9 +78,7 @@ func (d *Discovery) SaveCache(cache Cache) error {
 }
 
 func (d *Discovery) ListPackages() ([]Package, error) {
-	cmd := exec.Command("go", "list", "-f", "{{.ImportPath}}::{{.Dir}}", "./...")
-	cmd.Dir = d.Root
-	output, err := cmd.Output()
+	output, err := d.command("go", "list", "-f", "{{.ImportPath}}::{{.Dir}}", "./...")
 	if err != nil {
 		return nil, fmt.Errorf("list packages: %w", err)
 	}
@@ -146,9 +147,7 @@ func (d *Discovery) RefreshCache(pkgs []Package, cache Cache) (Cache, []string, 
 }
 
 func (d *Discovery) discoverTests(pkg Package) ([]string, error) {
-	cmd := exec.Command("go", "test", "-list", ".", pkg.ImportPath)
-	cmd.Dir = d.Root
-	output, err := cmd.Output()
+	output, err := d.command("go", "test", "-list", ".", pkg.ImportPath)
 	if err != nil {
 		return nil, fmt.Errorf("list tests for %s: %w", pkg.ImportPath, err)
 	}
@@ -222,4 +221,17 @@ func hashFile(hash io.Writer, path string) error {
 		return err
 	}
 	return nil
+}
+
+func (d *Discovery) command(name string, args ...string) ([]byte, error) {
+	if d.runCmd == nil {
+		d.runCmd = defaultRunCmd
+	}
+	return d.runCmd(d.Root, name, args...)
+}
+
+func defaultRunCmd(dir string, name string, args ...string) ([]byte, error) {
+	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
+	return cmd.Output()
 }
