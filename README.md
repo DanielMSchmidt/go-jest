@@ -16,29 +16,21 @@ Go terminal UI test runner inspired by Jest. It runs `go test` across all packag
 
 ## Installation
 
+- Go install: `go install github.com/danielmschmidt/go-jest/...@latest`
 - GitHub Releases: download the archive for your OS/arch, extract it, and move `go-jest` into your `PATH`.
-- From source (in this repo):
-
-```bash
-go install ./cmd/go-jest
-```
-
-- From a module path:
-
-```bash
-go install github.com/danielmschmidt/go-jest/cmd/go-jest@latest
-```
 
 ## Usage
 
 ```bash
-go run ./cmd/go-jest
+go-jest <project-path>
 ```
 
 Keys:
 - `a` run all tests
 - `o` run only failing tests
 - `f` open filter and select tests
+- `r` re-runs the selected test case
+- `x` removes the selected test case
 - `q` quit
 
 ## Config
